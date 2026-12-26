@@ -29,7 +29,7 @@ name = "vpn"
 path = "src/main.rs"
 
 [target.'cfg(target_os = "android")'.dependencies]
-jni = "0.21"
+jni = "0.22"
 
 [profile.release]
 strip = true
