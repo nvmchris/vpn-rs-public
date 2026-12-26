@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Open/close the VPN's UDP port forward on one or more UPnP routers (chained NAT).
+
+usage: vpn-upnp add|del|show PORT
+       vpn-upnp selftest
+
+Hops come from UPNP_HOPS, space separated "<IGD description URL>=<internal client IP>",
+innermost router first, e.g.
+  UPNP_HOPS="http://192.0.2.1:1900/igd.xml=192.0.2.10 http://198.51.100.1:5000/igd.xml=198.51.100.20"
+Each router forwards PORT/UDP to the given client (the Pi, or the next router's WAN IP).
+Stdlib only, so it runs on the Pi without installing anything.
+"""
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SERVICES = (
+    "urn:schemas-upnp-org:service:WANIPConnection:1",
+    "urn:schemas-upnp-org:service:WANPPPConnection:1",
+)
+TIMEOUT = 5
+MAX_XML = 1 << 20  # router description documents are a few KB; refuse anything huge
+
+
+def parse_hops(spec):
+    hops = []
+    for item in spec.split():
+        url, sep, client = item.rpartition("=")
+        if not sep or not url.startswith(("http://", "https://")) or not client:
+            raise ValueError(f"bad UPNP_HOPS entry {item!r}, want <url>=<client ip>")
+        hops.append((url, client))
+    return hops
+
+
+def check_control_url(desc_url, url):
+    """The router's XML must not point us (SSRF) at a different host than we asked."""
+    a, b = urllib.parse.urlsplit(desc_url), urllib.parse.urlsplit(url)
+    if (a.scheme, a.hostname) != (b.scheme, b.hostname):
+        raise RuntimeError(f"{desc_url}: control URL {url} is on another host")
+    return url
+
+
+def control_url(desc_url):
+    """Return (control URL, service type) of the WAN connection service."""
+    desc = urllib.request.urlopen(desc_url, timeout=TIMEOUT).read(MAX_XML).decode(errors="replace")
+    for st in SERVICES:
+        i = desc.find(f"<serviceType>{st}</serviceType>")
+        if i < 0:
+            continue
+        m = re.search(r"<controlURL>([^<]+)</controlURL>", desc[i:])
+        if not m:
+            raise RuntimeError(f"{desc_url}: service has no controlURL")
+        return check_control_url(desc_url, urllib.parse.urljoin(desc_url, m.group(1))), st
+    raise RuntimeError(f"{desc_url}: no WANIP/WANPPP connection service")
+
+
+def soap(url, st, action, args):
+    body = "".join(f"<{k}>{v}</{k}>" for k, v in args.items())
+    env = (
+        '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+        f'<u:{action} xmlns:u="{st}">{body}</u:{action}></s:Body></s:Envelope>'
+    )
+    req = urllib.request.Request(url, env.encode(), {
+        "Content-Type": 'text/xml; charset="utf-8"',
+        "SOAPAction": f'"{st}#{action}"',
+    })
+    try:
+        return urllib.request.urlopen(req, timeout=TIMEOUT).read().decode()
+    except urllib.error.HTTPError as e:
+        code = re.search(r"<errorCode>(\d+)", e.read().decode())
+        raise RuntimeError(f"{action}: HTTP {e.code}, UPnP error {code and code.group(1)}") from None
+
+
+def run(cmd, port, hops):
+    ok = True
+    for desc_url, client in hops:
+        key = {"NewRemoteHost": "", "NewExternalPort": port, "NewProtocol": "UDP"}
+        try:
+            url, st = control_url(desc_url)
+            if cmd == "add":
+                soap(url, st, "AddPortMapping", {
+                    **key, "NewInternalPort": port, "NewInternalClient": client,
+                    "NewEnabled": 1, "NewPortMappingDescription": "vpn-rs",
+                    "NewLeaseDuration": 0,
+                })
+            elif cmd == "del":
+                try:
+                    soap(url, st, "DeletePortMapping", key)
+                except RuntimeError as e:
+                    if "714" not in str(e):  # 714 = NoSuchEntryInArray: already gone
+                        raise
+            else:
+                try:
+                    out = soap(url, st, "GetSpecificPortMappingEntry", key)
+                except RuntimeError as e:
+                    if "714" not in str(e):
+                        raise
+                    print(f"{desc_url}: {port}/udp not forwarded")
+                    continue
+                got = re.search(r"<NewInternalClient>([^<]*)", out)
+                print(f"{desc_url}: {port}/udp -> {got and got.group(1)}")
+                continue
+            print(f"{desc_url}: {cmd} {port}/udp -> {client}")
+        except (OSError, RuntimeError) as e:
+            ok = False
+            print(f"{desc_url}: {cmd} failed: {e}", file=sys.stderr)
+    return ok
+
+
+def selftest():
+    assert parse_hops("http://a:1/d.xml=1.2.3.4 http://b/x=5.6.7.8") == [
+        ("http://a:1/d.xml", "1.2.3.4"), ("http://b/x", "5.6.7.8")]
+    assert parse_hops("") == []
+    for bad in ("nourl=1.2.3.4", "http://a/d.xml", "http://a/d.xml="):
+        try:
+            parse_hops(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad!r}")
+    assert check_control_url("http://r:1/d.xml", "http://r:2/ctl") == "http://r:2/ctl"
+    for evil in ("http://evil/ctl", "https://r/ctl", "http://r.evil:1/ctl"):
+        try:
+            check_control_url("http://r:1/d.xml", evil)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"accepted {evil!r}")
+    print("selftest ok")
+
+
+def main(argv):
+    if argv[1:] == ["selftest"]:
+        return selftest()
+    if len(argv) != 3 or argv[1] not in ("add", "del", "show") or not (argv[2].isascii() and argv[2].isdigit() and 0 < int(argv[2]) < 65536):
+        sys.exit(__doc__)
+    try:
+        hops = parse_hops(os.environ.get("UPNP_HOPS", ""))
+    except ValueError as e:
+        sys.exit(str(e))
+    if not hops:
+        print("UPNP_HOPS empty, nothing to do")
+        return
+    if not run(argv[1], int(argv[2]), hops):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

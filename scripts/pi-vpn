@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Deploy and control the vpn-rs server on a Raspberry Pi over SSH.
+set -euo pipefail
+
+HOST="${VPN_HOST:?set VPN_HOST to the SSH name or address of your server}"
+TARGET=aarch64-unknown-linux-gnu
+GLIBC=2.31 # old enough for Raspberry Pi OS bookworm and newer
+cd "$(dirname "$0")/.."
+
+usage() { echo "usage: $0 {deploy|start|stop|restart|status|logs}" >&2; exit 2; }
+
+deploy() {
+  [ -f server.toml ] || { echo "server.toml missing (see README)" >&2; exit 1; }
+  # rustup's cargo: a distro cargo (e.g. Arch's) has no aarch64 target.
+  PATH="$HOME/.cargo/bin:$PATH" cargo zigbuild --release --target "$TARGET.$GLIBC"
+  # Private temp dir (mode 700) so the private key in server.toml is never world-readable.
+  local tmp
+  tmp="$(ssh "$HOST" mktemp -d)"
+  local files=("target/$TARGET/release/vpn" deploy/vpn-rs.service deploy/vpn-upnp server.toml)
+  [ -f upnp.env ] && files+=(upnp.env)
+  scp -q "${files[@]}" "$HOST:$tmp/"
+  ssh -t "$HOST" "sudo install -m755 $tmp/vpn /usr/local/bin/vpn \
+    && sudo install -d -m700 /etc/vpn-rs \
+    && sudo install -m600 $tmp/server.toml /etc/vpn-rs/server.toml \
+    && sudo install -m755 $tmp/vpn-upnp /usr/local/bin/vpn-upnp \
+    && { [ ! -f $tmp/upnp.env ] || sudo install -m644 $tmp/upnp.env /etc/default/vpn-rs-upnp; } \
+    && sudo install -m644 $tmp/vpn-rs.service /etc/systemd/system/vpn-rs.service \
+    && sudo systemctl daemon-reload; rm -rf $tmp"
+  echo "deployed; start with: $0 start"
+}
+
+case "${1:-}" in
+  deploy) deploy ;;
+  start | stop | restart) ssh -t "$HOST" sudo systemctl "$1" vpn-rs ;;
+  status)
+    ssh "$HOST" 'systemctl is-active vpn-rs; P=$(systemctl show -p MainPID --value vpn-rs)
+      [ "$P" != 0 ] && ps -o rss=,vsz= -p "$P" | awk "{printf \"RSS %.1f MB, address space %.0f MB (limit 256)\\n\", \$1/1024, \$2/1024}"
+      set -a; . /etc/default/vpn-rs-upnp 2>/dev/null; vpn-upnp show 51820' ;;
+  logs) ssh -t "$HOST" journalctl -u vpn-rs -n 50 --no-pager ;;
+  *) usage ;;
+esac

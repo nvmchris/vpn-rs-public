@@ -1,0 +1,40 @@
+# vpn-rs server. No [Install] section on purpose: it never starts at boot,
+# only on demand (scripts/pi-vpn start|stop), so it uses no RAM while off.
+[Unit]
+Description=vpn-rs VPN server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Router port forwards (UPnP) only while running; '-' = a router hiccup never blocks the VPN.
+# VPN_PORT must match listen_port in server.toml; UPNP_HOPS comes from upnp.env
+# (installed world-readable outside /etc/vpn-rs so pi-vpn status can read it; no secrets).
+Environment=VPN_PORT=51820
+EnvironmentFile=-/etc/default/vpn-rs-upnp
+ExecStartPre=-/usr/local/bin/vpn-upnp add ${VPN_PORT}
+ExecStart=/usr/local/bin/vpn up /etc/vpn-rs/server.toml
+ExecStopPost=-/usr/local/bin/vpn-upnp del ${VPN_PORT}
+Restart=on-failure
+RestartSec=5
+# Hard cap so the Pi can never run out of RAM because of the VPN.
+# Raspberry Pi OS boots with cgroup_disable=memory, so MemoryMax is not enforced there;
+# LimitAS (address-space rlimit) works without cgroups. Few malloc arenas keep the
+# reserved address space small, so 256M is generous for a process using a few MB.
+LimitAS=256M
+Environment=MALLOC_ARENA_MAX=2
+MemoryMax=64M
+MemorySwapMax=0
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+# Only what the tunnel needs: TUN, routes, iptables, SO_MARK. Verify with
+# `systemd-analyze security vpn-rs` and a client handshake after deploying.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native

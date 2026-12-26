@@ -1,0 +1,7 @@
+/target
+
+# Private keys and configs (contain private keys)
+*.key
+/server.toml
+/client*.toml
+/upnp.env
